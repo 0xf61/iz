@@ -132,6 +132,40 @@ func TestCmdAliasAndSizeFilter(t *testing.T) {
 	}
 }
 
+func TestQuotedCmdAndToolExactMatch(t *testing.T) {
+	path := testDB(t)
+	mustInsert(t, path, sampleRun("ls", "ls ", "bare"), "bare")
+	mustInsert(t, path, sampleRun("ls", "ls -la", "flags"), "flags")
+	mustInsert(t, path, sampleRun("lsof", "lsof -i", "open files"), "open files")
+
+	db, _ := openDBAt(path)
+	defer db.Close()
+
+	// Unquoted cmd:ls / tool:ls remains a prefix match on tool.
+	for _, q := range []string{"cmd:ls", "tool:ls"} {
+		runs, err := queryRuns(db, q)
+		if err != nil || len(runs) != 3 {
+			t.Errorf("%s → %d runs, %v (want 3)", q, len(runs), err)
+		}
+	}
+
+	// Quoted cmd:"..." matches exact trimmed cmd, including values with spaces.
+	runs, err := queryRuns(db, `cmd:"ls"`)
+	if err != nil || len(runs) != 1 || runs[0].Cmd != "ls " {
+		t.Errorf(`cmd:"ls" → %+v, %v`, runs, err)
+	}
+	runs, err = queryRuns(db, `cmd:"ls -la"`)
+	if err != nil || len(runs) != 1 || runs[0].Cmd != "ls -la" {
+		t.Errorf(`cmd:"ls -la" → %+v, %v`, runs, err)
+	}
+
+	// Quoted tool:"..." matches exact tool name without prefix expansion.
+	runs, err = queryRuns(db, `tool:"ls"`)
+	if err != nil || len(runs) != 2 {
+		t.Errorf(`tool:"ls" → %d runs, %v (want 2)`, len(runs), err)
+	}
+}
+
 func TestParseSize(t *testing.T) {
 	cases := []struct {
 		in   string

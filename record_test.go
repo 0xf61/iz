@@ -241,6 +241,7 @@ func TestRunRecordPipeModeLingeringGrandchild(t *testing.T) {
 func TestRunRecordPipeModeForwardsSignal(t *testing.T) {
 	path := testDB(t)
 	t.Setenv("IZ", path)
+	t.Setenv("IZ_RECORD_ERRORS", "1")
 	// Keep SIGTERM caught by the test too: if it ever arrived before iz
 	// registers its forwarder, the test fails instead of killing the binary.
 	guard := make(chan os.Signal, 1)
@@ -599,5 +600,163 @@ func TestPipelineHelpers(t *testing.T) {
 		if strings.HasPrefix(kv, "IZ_SHELL_CMD=") || strings.HasPrefix(kv, "IZ_PIPELINE_ID=") {
 			t.Errorf("cleanChildEnv leaked %q", kv)
 		}
+	}
+}
+
+func TestShouldSkipRun(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		exit int
+		want bool
+	}{
+		{"exit0_empty", "", 0, false},
+		{"exit1_empty", "", 1, true},
+		{"exit1_whitespace", "   \n\t ", 1, true},
+		{"exit1_ansi_only", "\x1b[31m\x1b[0m\n", 1, true},
+		{"exit2_usage_start", "usage: nmap [Scan Type] target", 2, true},
+		{"exit2_usage_colored", "\x1b[31mUsage: tool [options]\x1b[0m\n", 2, true},
+		{"exit2_unrecognized_args", "error: unrecognized arguments: --foo", 2, true},
+		{"exit2_invalid_flag", "invalid flag: --bogus\n", 2, true},
+		{"exit127_cmd_not_found", "bash: foo: command not found\n", 127, true},
+		{"exit1_no_such_file", "cat: missing.txt: No such file or directory\n", 1, true},
+		{"exit1_try_help", "ls: invalid option -- 'Z'\nTry 'ls --help' for more information.\n", 2, true},
+		{"exit1_real_tool_err", "ssh: connect to host 10.0.0.1 port 22: Connection refused\n", 255, false},
+		{"exit1_permission_denied", "Error: Permission denied (publickey)\n", 1, false},
+		{"exit1_cpu_usage_not_cli", "CPU usage: 99% threshold exceeded\n", 1, false},
+		{"exit2_long_usage_kept", "usage: " + strings.Repeat("x", maxSkipErrBytes), 2, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldSkipRun([]byte(tc.raw), tc.exit); got != tc.want {
+				t.Errorf("shouldSkipRun(%q, %d) = %v, want %v", tc.raw, tc.exit, got, tc.want)
+			}
+		})
+	}
+
+	for _, v := range []string{"1", "true", "yes"} {
+		t.Setenv("IZ_RECORD_ERRORS", v)
+		if shouldSkipRun([]byte("usage: foo"), 2) {
+			t.Errorf("IZ_RECORD_ERRORS=%q should disable skipping", v)
+		}
+	}
+	for _, v := range []string{"0", "false"} {
+		t.Setenv("IZ_RECORD_ERRORS", v)
+		if !shouldSkipRun([]byte("usage: foo"), 2) {
+			t.Errorf("IZ_RECORD_ERRORS=%q should keep skipping enabled", v)
+		}
+	}
+}
+
+func TestRunRecordErrorFiltering(t *testing.T) {
+	path := testDB(t)
+	t.Setenv("IZ", path)
+
+	if code := runRecord([]string{"sh", "-c", "exit 2"}); code != 2 {
+		t.Fatalf("empty fail exit=%d, want 2", code)
+	}
+	if code := runRecord([]string{"sh", "-c", "echo 'usage: mytool [opts]' >&2; exit 2"}); code != 2 {
+		t.Fatalf("usage fail exit=%d, want 2", code)
+	}
+	if n := countRuns(t, path); n != 0 {
+		t.Fatalf("countRuns = %d, want 0 after filtered failures", n)
+	}
+
+	// Real tool error (non-CLI pattern) is still recorded.
+	if code := runRecord([]string{"sh", "-c", "echo 'connect: connection refused' >&2; exit 1"}); code != 1 {
+		t.Fatalf("real err exit=%d, want 1", code)
+	}
+	if n := countRuns(t, path); n != 1 {
+		t.Fatalf("countRuns = %d, want 1", n)
+	}
+
+	// IZ_RECORD_ERRORS=1 records empty failures too.
+	t.Setenv("IZ_RECORD_ERRORS", "1")
+	if code := runRecord([]string{"sh", "-c", "exit 3"}); code != 3 {
+		t.Fatalf("override exit=%d, want 3", code)
+	}
+	if n := countRuns(t, path); n != 2 {
+		t.Fatalf("countRuns = %d, want 2 with IZ_RECORD_ERRORS=1", n)
+	}
+}
+
+func TestRecordPipelineSkipsEmptyError(t *testing.T) {
+	path := testDB(t)
+	db, err := openDBAt(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Both stages fail with empty output -> no run row and no leftover pipeline_stages.
+	s1 := PipelineStage{
+		PGID: 1001, PidKey: "p1", StagePos: 0, Ts: 100, EndTs: 101,
+		Tool: "subfinder", Cmd: "subfinder -d a", ShellCmd: "subfinder -d a | httpx",
+		Cwd: "/tmp", Hostname: "h", ExitCode: 1, Raw: nil,
+	}
+	if id, _, _, _, _, err := recordPipelineStage(db, s1, 2); err != nil || id != 0 {
+		t.Fatalf("stage 1 id=%d err=%v, want 0, nil", id, err)
+	}
+	s2 := PipelineStage{
+		PGID: 1001, PidKey: "p1", StagePos: 2, Ts: 101, EndTs: 102,
+		Tool: "httpx", Cmd: "httpx", ShellCmd: "subfinder -d a | httpx",
+		Cwd: "/tmp", Hostname: "h", ExitCode: 2, Raw: []byte("usage: httpx"),
+	}
+	if id, _, _, _, _, err := recordPipelineStage(db, s2, 2); err != nil || id != 0 {
+		t.Fatalf("stage 2 id=%d err=%v, want 0, nil", id, err)
+	}
+	if n := countRuns(t, path); n != 0 {
+		t.Errorf("runs = %d, want 0", n)
+	}
+	var stCount int
+	db.QueryRow(`SELECT count(*) FROM pipeline_stages`).Scan(&stCount) //nolint
+	if stCount != 0 {
+		t.Errorf("pipeline_stages = %d, want 0", stCount)
+	}
+
+	// Stage 1 succeeds empty (creates tentative run), stage 2 fails empty -> purges tentative run & FTS.
+	p2s1 := PipelineStage{
+		PGID: 1002, PidKey: "p2", StagePos: 0, Ts: 200, EndTs: 201,
+		Tool: "subfinder", Cmd: "subfinder -d b", ShellCmd: "subfinder -d b | httpx",
+		Cwd: "/tmp", Hostname: "h", ExitCode: 0, Raw: nil,
+	}
+	tentID, _, _, _, _, err := recordPipelineStage(db, p2s1, 2)
+	if err != nil || tentID == 0 {
+		t.Fatalf("p2 stage 1 tentID=%d err=%v, want >0, nil", tentID, err)
+	}
+	p2s2 := PipelineStage{
+		PGID: 1002, PidKey: "p2", StagePos: 2, Ts: 201, EndTs: 202,
+		Tool: "httpx", Cmd: "httpx", ShellCmd: "subfinder -d b | httpx",
+		Cwd: "/tmp", Hostname: "h", ExitCode: 2, Raw: nil,
+	}
+	if id, _, _, _, _, err := recordPipelineStage(db, p2s2, 2); err != nil || id != 0 {
+		t.Fatalf("p2 stage 2 id=%d err=%v, want 0, nil", id, err)
+	}
+	if n := countRuns(t, path); n != 0 {
+		t.Errorf("runs after tentative purge = %d, want 0", n)
+	}
+	var ftsLeft int
+	db.QueryRow(`SELECT count(*) FROM outputs_fts WHERE rowid=?`, tentID).Scan(&ftsLeft) //nolint
+	if ftsLeft != 0 {
+		t.Errorf("outputs_fts = %d, want 0 after tentative purge", ftsLeft)
+	}
+
+	// Partial pipeline preservation: stage 1 has output, stage 2 fails empty -> merged run preserved.
+	p3s1 := PipelineStage{
+		PGID: 1003, PidKey: "p3", StagePos: 0, Ts: 300, EndTs: 301,
+		Tool: "subfinder", Cmd: "subfinder -d c", ShellCmd: "subfinder -d c | httpx",
+		Cwd: "/tmp", Hostname: "h", ExitCode: 0, Raw: []byte("api.example.com\n"),
+	}
+	if _, _, _, _, _, err := recordPipelineStage(db, p3s1, 2); err != nil {
+		t.Fatal(err)
+	}
+	p3s2 := PipelineStage{
+		PGID: 1003, PidKey: "p3", StagePos: 2, Ts: 301, EndTs: 302,
+		Tool: "httpx", Cmd: "httpx", ShellCmd: "subfinder -d c | httpx",
+		Cwd: "/tmp", Hostname: "h", ExitCode: 1, Raw: nil,
+	}
+	keptID, _, _, _, _, err := recordPipelineStage(db, p3s2, 2)
+	if err != nil || keptID == 0 {
+		t.Fatalf("p3 stage 2 keptID=%d err=%v, want >0, nil", keptID, err)
 	}
 }

@@ -34,7 +34,9 @@ asciinema, and full-text search over both.
   and an FTS5 index over the plain text.
 - **Cleanup**: clear-screen sequences are dropped and progress-bar redraws
   collapse to their final frame, so replayed output looks like what you
-  actually saw.
+  actually saw. Failing runs with empty output or short (`< 512` B) CLI
+  usage/syntax errors are skipped automatically (set `IZ_RECORD_ERRORS=1`
+  to record everything).
 - **Search**: the TUI lists one colored line per run — id, date, tool,
   directory, command — and re-runs the full-text query live as you type
   (`change:reload` + `--phony`, so fzf itself never re-filters and every
@@ -109,6 +111,7 @@ iz sh 42 -- 443                   # same, highlighting "443" (after -- a number 
 iz e 42                           # open output #42 in $EDITOR
 iz i cargo build.log              # import a log file
 iz m laptop.db                    # merge a db from another machine (runs + notes)
+iz clean --dry-run                # preview failed/empty runs to remove (--failed, --empty, --has-raw skips size=0 history, --tool, --max-bytes)
 iz l                              # list auto-record wrappers
 iz d less                         # remove a wrapper
 iz update                         # update iz to the latest GitHub release

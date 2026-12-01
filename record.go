@@ -396,9 +396,77 @@ func savePipelineRun(db *sql.DB, st PipelineStage, outPipe bool) int {
 	if expected == 0 && outPipe {
 		return st.ExitCode
 	}
+	if id == 0 {
+		return st.ExitCode
+	}
 	fmt.Fprintf(os.Stderr, "[iz] #%d saved · exit=%d · %.1fs · %s\n",
 		id, finalExit, finalDur.Seconds(), humanBytes(finalSize))
 	return st.ExitCode
+}
+
+const maxSkipErrBytes = 512
+
+var cliErrorPatterns = []string{
+	"unrecognized arguments:",
+	"unrecognized option",
+	"unknown flag",
+	"unknown shorthand flag",
+	"unknown option",
+	"unknown command",
+	"invalid flag",
+	"invalid option",
+	"illegal option",
+	"flag provided but not defined",
+	"requires an argument",
+	"flag needs an argument",
+	"missing operand",
+	"the following arguments are required",
+	"too few arguments",
+	"too many arguments",
+	"command not found",
+	"no such file or directory",
+	"--help' for more information",
+	"try '--help'",
+	"-h for help",
+	"--help for usage",
+}
+
+// recordErrorsEnabled reports whether IZ_RECORD_ERRORS disables error filtering.
+func recordErrorsEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("IZ_RECORD_ERRORS"))) {
+	case "1", "true", "yes":
+		return true
+	}
+	return false
+}
+
+// isCLIError reports whether plain (ANSI-stripped, trimmed) output looks like
+// a CLI usage, syntax, or command-startup error.
+func isCLIError(plain []byte) bool {
+	low := strings.ToLower(string(plain))
+	if strings.HasPrefix(low, "usage:") || strings.Contains(low, "\nusage:") {
+		return true
+	}
+	for _, pat := range cliErrorPatterns {
+		if strings.Contains(low, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+// shouldSkipRun reports whether a finished run should be omitted from history:
+// failing runs with empty output, or short (<512B) CLI usage/syntax errors,
+// unless IZ_RECORD_ERRORS is enabled.
+func shouldSkipRun(raw []byte, exit int) bool {
+	if exit == 0 || recordErrorsEnabled() {
+		return false
+	}
+	plain := bytes.TrimSpace(stripANSI(raw))
+	if len(plain) == 0 {
+		return true
+	}
+	return len(plain) < maxSkipErrBytes && isCLIError(plain)
 }
 
 // saveRun stores a finished run and reports it on stderr; it returns exit.
@@ -432,6 +500,10 @@ func saveRun(db *sql.DB, args []string, start time.Time, out []byte, exit int) i
 			Raw:      raw,
 		}
 		return savePipelineRun(db, st, outPipe)
+	}
+
+	if shouldSkipRun(raw, exit) {
+		return exit
 	}
 
 	z := gz(raw)

@@ -23,6 +23,7 @@ Usage:
   iz l                       list auto-record tools
   iz i [tool] <file>         import a file (e.g. iz i nmap gm.xml)
   iz m <iz.db>               merge another machine's database (runs + notes)
+  iz clean [options]         remove failed/empty runs (supports --dry-run)
   iz sync                    two-way sync with remote LibSQL/Turso (IZ_SYNC_URL)
   iz update                  update iz to the latest GitHub release
   iz version                 print iz version
@@ -85,6 +86,8 @@ func main() {
 		os.Exit(delRuns(args))
 	case "import", "i":
 		os.Exit(importCmd(args))
+	case "clean":
+		os.Exit(cleanCmd(args))
 	case "merge", "m":
 		os.Exit(oneArg("iz m <iz.db>", args, mergeCmd))
 	case "init":

@@ -480,28 +480,11 @@ func recordPipelineStage(db *sql.DB, st PipelineStage, expectedStages int) (runI
 		pending = 1
 	}
 
-	r, rawGz, ftsText := mergePipelineStages(stages)
-	if existingRunID > 0 {
-		updated, err := updateRunTx(tx, existingRunID, r, rawGz, ftsText)
-		if err != nil {
-			return 0, 0, st.ExitCode, 0, stageCount, err
-		}
-		if updated {
-			runID = existingRunID
-		} else {
-			// Run was deleted mid-pipeline; create a fresh run row.
-			id, err := insertRunTx(tx, r, rawGz, ftsText)
-			if err != nil {
-				return 0, 0, st.ExitCode, 0, stageCount, err
-			}
-			runID = id
-		}
-	} else {
-		id, err := insertRunTx(tx, r, rawGz, ftsText)
-		if err != nil {
-			return 0, 0, st.ExitCode, 0, stageCount, err
-		}
-		runID = id
+	r, combined, rawGz, ftsText := mergePipelineStages(stages)
+	skip := shouldSkipRun(combined, int(r.ExitCode.Int64))
+	runID, err = syncPipelineRunTx(tx, existingRunID, r, rawGz, ftsText, pending, skip)
+	if err != nil {
+		return 0, 0, st.ExitCode, 0, stageCount, err
 	}
 
 	if expectedStages > 0 && stageCount >= expectedStages {
@@ -519,11 +502,30 @@ func recordPipelineStage(db *sql.DB, st PipelineStage, expectedStages int) (runI
 	return runID, r.Size.Int64, int(r.ExitCode.Int64), time.Duration(r.Dur.Int64) * time.Millisecond, stageCount, nil
 }
 
+func syncPipelineRunTx(tx *sql.Tx, existingRunID int64, r Run, rawGz, ftsText []byte, pending int, skip bool) (int64, error) {
+	if skip {
+		if pending == 0 && existingRunID > 0 {
+			if err := purge(bg, tx, "runs", "outputs_fts", []any{existingRunID}); err != nil {
+				return 0, err
+			}
+			return 0, nil
+		}
+		return existingRunID, nil
+	}
+	if existingRunID > 0 {
+		updated, err := updateRunTx(tx, existingRunID, r, rawGz, ftsText)
+		if err != nil || updated {
+			return existingRunID, err
+		}
+	}
+	return insertRunTx(tx, r, rawGz, ftsText)
+}
+
 // mergePipelineStages combines multiple wrapped stages into one Run.
 // If only one stage produced output, its output is kept directly (avoiding
 // empty downstream noise while preserving upstream findings). If multiple
 // stages produced output, each non-empty stage is labeled in order.
-func mergePipelineStages(stages []PipelineStage) (Run, []byte, []byte) {
+func mergePipelineStages(stages []PipelineStage) (Run, []byte, []byte, []byte) {
 	first := stages[0]
 	last := stages[len(stages)-1]
 	minTs := first.Ts
@@ -587,7 +589,7 @@ func mergePipelineStages(stages []PipelineStage) (Run, []byte, []byte) {
 		Dur:      ni(durMs),
 		Size:     ni(int64(len(z))),
 	}
-	return r, z, truncFTS(stripANSI(combined))
+	return r, combined, z, truncFTS(stripANSI(combined))
 }
 
 // splitTopLevel splits s on separator tokens outside quotes, escapes, and (...)
@@ -909,15 +911,25 @@ func pipelineWrappedCount(shellCmd, currentCmd, currentTool string, tools []stri
 // deleteRuns removes runs and their FTS rows in one transaction, leaving
 // tombstones; returns how many were deleted (ids not found are skipped).
 func deleteRuns(db *sql.DB, ids []int64) (int, error) {
+	n, _, err := deleteRunsWithBytes(db, ids)
+	return n, err
+}
+
+// deleteRunsWithBytes removes runs, their FTS rows, and pipeline_stages in one
+// transaction, leaving tombstones; returns deleted count and total freed bytes.
+func deleteRunsWithBytes(db *sql.DB, ids []int64) (int, int64, error) {
 	tx, err := db.Begin()
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	defer tx.Rollback() //nolint
 	n := 0
+	var freed int64
 	for _, id := range ids {
 		var r Run
-		err := tx.QueryRow(`SELECT hostname,ts,tool,cmd FROM runs WHERE id=?`, id).Scan(&r.Hostname, &r.Ts, &r.Tool, &r.Cmd)
+		var sz int64
+		err := tx.QueryRow(`SELECT hostname,ts,tool,cmd,coalesce(size, length(raw), 0) FROM runs WHERE id=?`, id).
+			Scan(&r.Hostname, &r.Ts, &r.Tool, &r.Cmd, &sz)
 		if err == sql.ErrNoRows {
 			continue
 		}
@@ -931,14 +943,15 @@ func deleteRuns(db *sql.DB, ids []int64) (int, error) {
 			err = purge(bg, tx, "runs", "outputs_fts", []any{id})
 		}
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		n++
+		freed += sz
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return n, nil
+	return n, freed, nil
 }
 
 func tombstone(ex dbtx, key string) error {
@@ -1204,6 +1217,40 @@ func dirCond(v string) (string, []any) {
 // (output text is indexed), host:/dir:/tool:/size: become SQL filters.
 func queryRuns(db *sql.DB, query string) ([]Run, error) { return searchRuns(db, query, 1000, false) }
 
+// splitQueryTokens splits query on whitespace while keeping quoted filter values
+// like cmd:"ls -la" together as one token.
+func splitQueryTokens(query string) []string {
+	var tokens []string
+	var cur strings.Builder
+	inQuote := false
+	for _, r := range query {
+		if r == '"' && (inQuote || strings.HasSuffix(cur.String(), ":")) {
+			inQuote = !inQuote
+			cur.WriteRune(r)
+			continue
+		}
+		if !inQuote && unicode.IsSpace(r) {
+			if cur.Len() > 0 {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
+			}
+			continue
+		}
+		cur.WriteRune(r)
+	}
+	if cur.Len() > 0 {
+		tokens = append(tokens, cur.String())
+	}
+	return tokens
+}
+
+func unquoteFilterVal(v string) (string, bool) {
+	if len(v) >= 2 && strings.HasPrefix(v, `"`) && strings.HasSuffix(v, `"`) {
+		return v[1 : len(v)-1], true
+	}
+	return v, false
+}
+
 // searchRuns is queryRuns with a limit; withText also loads the indexed text
 // and keeps the first matching line in Snippet (recall). Note filters (ns:,
 // tag:...) belong to the other side of recall and are ignored.
@@ -1211,7 +1258,7 @@ func searchRuns(db *sql.DB, query string, limit int, withText bool) ([]Run, erro
 	var conds string
 	var args []any
 	var terms []string
-	for _, t := range strings.Fields(query) {
+	for _, t := range splitQueryTokens(query) {
 		switch {
 		case strings.HasPrefix(t, "host:"):
 			c, a := likePrefix("r.hostname", strings.TrimPrefix(t, "host:"))
@@ -1219,9 +1266,22 @@ func searchRuns(db *sql.DB, query string, limit int, withText bool) ([]Run, erro
 		case strings.HasPrefix(t, "dir:"):
 			c, a := dirCond(strings.TrimPrefix(t, "dir:"))
 			conds, args = conds+c, append(args, a...)
-		case strings.HasPrefix(t, "cmd:"), strings.HasPrefix(t, "tool:"):
-			c, a := likePrefix("r.tool", t[strings.Index(t, ":")+1:])
-			conds, args = conds+c, append(args, a)
+		case strings.HasPrefix(t, "cmd:"):
+			if v, exact := unquoteFilterVal(strings.TrimPrefix(t, "cmd:")); exact {
+				conds += " AND trim(r.cmd) = ?"
+				args = append(args, strings.TrimSpace(v))
+			} else {
+				c, a := likePrefix("r.tool", v)
+				conds, args = conds+c, append(args, a)
+			}
+		case strings.HasPrefix(t, "tool:"):
+			if v, exact := unquoteFilterVal(strings.TrimPrefix(t, "tool:")); exact {
+				conds += " AND r.tool = ?"
+				args = append(args, v)
+			} else {
+				c, a := likePrefix("r.tool", v)
+				conds, args = conds+c, append(args, a)
+			}
 		case strings.HasPrefix(t, "size:"):
 			if op, n, ok := parseSize(strings.TrimPrefix(t, "size:")); ok {
 				conds += fmt.Sprintf(" AND r.size %s ?", op)
