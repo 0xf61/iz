@@ -208,6 +208,43 @@ func TestInstallAntigravityPluginAndRemoveIfOurs(t *testing.T) {
 	}
 }
 
+func TestInstallOmpAndPiInstructions(t *testing.T) {
+	home := t.TempDir()
+	for _, tc := range []struct {
+		agent string
+		dir   string
+		rel   string
+	}{
+		{"omp", ".omp", filepath.Join(".omp", "agent", "AGENTS.md")},
+		{"pi", ".pi", filepath.Join(".pi", "agent", "AGENTS.md")},
+	} {
+		if isAgentInstalled(home, tc.agent) {
+			t.Fatalf("%s should not be detected before dir exists", tc.agent)
+		}
+		if err := os.MkdirAll(filepath.Join(home, tc.dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if !isAgentInstalled(home, tc.agent) {
+			t.Fatalf("%s should be detected after dir exists", tc.agent)
+		}
+		changed, err := installAgentInstructions(home, tc.agent)
+		if err != nil || !changed {
+			t.Fatalf("%s first install: changed=%v err=%v", tc.agent, changed, err)
+		}
+		got, err := osReadFile(filepath.Join(home, tc.rel))
+		if err != nil {
+			t.Fatalf("%s read %s: %v", tc.agent, tc.rel, err)
+		}
+		if !strings.Contains(got, "<!-- iz-memory:begin -->") {
+			t.Errorf("%s missing iz-memory block", tc.agent)
+		}
+		changed, err = installAgentInstructions(home, tc.agent)
+		if err != nil || changed {
+			t.Errorf("%s re-install: changed=%v err=%v, want no change", tc.agent, changed, err)
+		}
+	}
+}
+
 // A whitespace-only file gets the block alone, without leading blank lines.
 func TestPatchManagedBlockBlankFile(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "AGENTS.md")

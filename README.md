@@ -85,7 +85,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o dist/iz-linux-amd64 .
 
 ## Quick Setup & Shell Integration
 
-Run `iz init` to automatically configure your current shell (fish, zsh, or bash) and detect installed AI coding assistants (Claude Code, OpenCode, Antigravity, Cursor):
+Run `iz init` to automatically configure your current shell (fish, zsh, or bash) and detect installed AI coding assistants (Claude Code, OpenCode, Antigravity, Cursor, Oh My Pi, Pi):
 
 ```sh
 iz init           # auto-detect shell and AI assistants and inject hooks

@@ -396,7 +396,7 @@ func initCmd(args []string) int {
 			i++
 		case "--agent", "-a":
 			if i+1 >= len(args) {
-				fmt.Fprintln(os.Stderr, "iz init: --agent requires an agent name (claude, opencode, antigravity, cursor)")
+				fmt.Fprintln(os.Stderr, "iz init: --agent requires an agent name (claude, opencode, antigravity, cursor, omp, pi)")
 				return 2
 			}
 			targetAgent = args[i+1]
@@ -408,7 +408,7 @@ Usage:
   iz init                     Auto-detect current shell & AI assistants and configure them
   iz init <fish|zsh|bash>     Print shell integration script to stdout
   iz init --shell <name>      Install hook into shell config (fish, zsh, bash)
-  iz init --agent <name>      Install memory instructions into AI config (claude, opencode, antigravity, cursor)
+  iz init --agent <name>      Install memory instructions into AI config (claude, opencode, antigravity, cursor, omp, pi)
   iz init --show              Show detected shells, agents and installation status`)
 			return 0
 		default:
@@ -474,7 +474,7 @@ Usage:
 			fmt.Fprintf(os.Stderr, "[iz] assistant %s already configured\n", targetAgent)
 		}
 	} else if autoMode {
-		for _, ag := range []string{"claude", "opencode", "antigravity", "cursor"} {
+		for _, ag := range []string{"claude", "opencode", "antigravity", "cursor", "omp", "pi"} {
 			if isAgentInstalled(home, ag) {
 				changed, err := installAgentInstructions(home, ag)
 				if err != nil {
@@ -539,6 +539,12 @@ func isAgentInstalled(home, agent string) bool {
 	case "cursor":
 		fi, err := os.Stat(filepath.Join(home, ".cursor"))
 		return err == nil && fi.IsDir()
+	case "omp":
+		fi, err := os.Stat(filepath.Join(home, ".omp"))
+		return err == nil && fi.IsDir()
+	case "pi":
+		fi, err := os.Stat(filepath.Join(home, ".pi"))
+		return err == nil && fi.IsDir()
 	}
 	return false
 }
@@ -570,6 +576,10 @@ func installAgentInstructions(home, agent string) (changed bool, err error) {
 		targetPath = filepath.Join(pluginDir, "rules", "AGENTS.md")
 	case "cursor":
 		targetPath = filepath.Join(home, ".cursorrules")
+	case "omp":
+		targetPath = filepath.Join(home, ".omp", "agent", "AGENTS.md")
+	case "pi":
+		targetPath = filepath.Join(home, ".pi", "agent", "AGENTS.md")
 	default:
 		return false, fmt.Errorf("unknown agent %s", agent)
 	}
@@ -726,6 +736,8 @@ func showInitStatus(home string) int {
 		{"opencode", filepath.Join(home, ".config", "opencode", "AGENTS.md")},
 		{"antigravity", filepath.Join(home, ".gemini", "config", "plugins", "iz", "rules", "AGENTS.md")},
 		{"cursor", filepath.Join(home, ".cursorrules")},
+		{"omp", filepath.Join(home, ".omp", "agent", "AGENTS.md")},
+		{"pi", filepath.Join(home, ".pi", "agent", "AGENTS.md")},
 	}
 	fmt.Println("\nAI Assistants:")
 	for _, a := range agents {
